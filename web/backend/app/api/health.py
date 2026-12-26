@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter
 
+from ..infrastructure.providers.factory import container_provider, provider_mode, service_provider
+
 from .. import __version__
 from ..config import STATE_FILE, get_settings
 
@@ -26,4 +28,6 @@ def health() -> dict:
         "frontend_built": (settings.frontend_dist / "index.html").is_file(),
         "auth_enabled": settings.auth_enabled,
         "mode": "dashboard",
+        "provider_mode": provider_mode(),
+        "container_provider": container_provider().health_status(),
     }

@@ -37,3 +37,6 @@ Thumbs.db
 .vscode/
 *.swp
 *~
+
+# Refactoring artifacts -----------------------------------------------------
+graphify-out/
