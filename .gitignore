@@ -5,6 +5,7 @@ config/manager.conf
 web/config/web.env
 
 # Runtime data --------------------------------------------------------------
+var/
 backups/
 logs/
 state/
