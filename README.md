@@ -10,17 +10,28 @@ mengelola backup, dan mengatur jadwal timer (lihat §14).
 > reboot otomatis. Semua tindakan perbaikan dilakukan manual setelah Anda
 > meninjau notifikasi.
 
-- Lokasi: `/home/server/homelab-manager`
+- Lokasi: `~/homelab-manager` (contoh; `./hm` dan `dev.ps1` mengikuti lokasi repo sebenarnya)
 - Server: `Arch Homelab` (hostname `arch`)
 - Timezone tampilan: `Asia/Jakarta` (sistem tetap UTC; jam dikonversi di script)
-- Berjalan sebagai user `server` lewat **systemd user timer** (bukan root)
+- Berjalan sebagai user biasa lewat **systemd user timer** (bukan root)
+
+> **Deployment ringkas (refactor):** di Arch Linux gunakan `./hm start` dan
+> `./hm stop`; data runtime baru disimpan di `$XDG_DATA_HOME/homelab-manager`
+> (default `~/.local/share/homelab-manager`, dapat diganti lewat
+> `HM_WEB_RUNTIME_DIR`) tanpa menimpa data legacy di repo. Detail ada di
+> [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). Di Windows native tanpa WSL/Docker
+> gunakan `.\dev.ps1 setup|start|stop|test|build` (lihat
+> [`docs/WINDOWS_DEVELOPMENT.md`](docs/WINDOWS_DEVELOPMENT.md)); test suite
+> diverifikasi di [`docs/TESTING.md`](docs/TESTING.md), desain OOP di
+> [`docs/OOP_DESIGN.md`](docs/OOP_DESIGN.md), dan arsitektur di
+> [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ---
 
 ## 1. Struktur direktori
 
 ```text
-/home/server/homelab-manager/
+~/homelab-manager/
 ├── bin/
 │   └── homelab-manager          # dispatcher command
 ├── config/
@@ -91,7 +102,7 @@ Tidak ada script yang memanggil `pacman -Syu`, `docker pull`, `docker compose up
 Salin template lebih dulu (file hasil salinan tidak akan masuk git):
 
 ```bash
-cd /home/server/homelab-manager
+cd ~/homelab-manager
 cp config/manager.conf.example config/manager.conf
 cp config/telegram.env.example config/telegram.env
 chmod 600 config/manager.conf config/telegram.env
@@ -108,7 +119,7 @@ menjalankan timer atau backup.
 3. Isi file privat (jangan lewat chat/terminal publik):
 
 ```bash
-nano /home/server/homelab-manager/config/telegram.env
+nano ~/homelab-manager/config/telegram.env
 ```
 
 ```ini
@@ -120,7 +131,7 @@ TELEGRAM_SILENT=false
 4. Pastikan permission:
 
 ```bash
-chmod 600 /home/server/homelab-manager/config/telegram.env
+chmod 600 ~/homelab-manager/config/telegram.env
 ```
 
 5. Uji:
@@ -176,7 +187,7 @@ homelab-manager logs 100          # 100 baris log terakhir
 `homelab-manager` tersedia lewat symlink
 `/home/server/.local/bin/homelab-manager`; `~/.local/bin` ditambahkan ke `PATH`
 di `~/.config/fish/config.fish`. Tanpa fish, panggil path lengkap:
-`/home/server/homelab-manager/bin/homelab-manager`.
+`~/homelab-manager/bin/homelab-manager`.
 
 Exit code: `0` sukses, `1` pemeriksaan/backup gagal (dipakai systemd), `2` command salah.
 
@@ -217,7 +228,7 @@ Last backup completed successfully.
 ```bash
 homelab-manager logs          # 50 baris terakhir
 homelab-manager logs 200
-tail -f /home/server/homelab-manager/logs/manager.log
+tail -f ~/homelab-manager/logs/manager.log
 journalctl --user -u homelab-manager-arch.service --since today
 ```
 
@@ -258,7 +269,7 @@ sebelum `backup` sungguhan.
 - SHA256 dicatat di file `.sha256`:
 
 ```bash
-cd /home/server/homelab-manager/backups/daily
+cd ~/homelab-manager/backups/daily
 sha256sum -c backup-YYYYMMDD-HHMMSS.tar.zst.sha256
 zstd -t backup-YYYYMMDD-HHMMSS.tar.zst
 tar --use-compress-program=zstd -tf backup-YYYYMMDD-HHMMSS.tar.zst | head
@@ -280,7 +291,7 @@ tar --use-compress-program=zstd -tf backup-....tar.zst | head -50
 
 # 2. Ekstrak ke direktori sementara (jangan langsung menimpa project)
 mkdir -p /tmp/restore && tar --use-compress-program=zstd -xf \
-  /home/server/homelab-manager/backups/daily/backup-....tar.zst -C /tmp/restore
+  ~/homelab-manager/backups/daily/backup-....tar.zst -C /tmp/restore
 
 # 3. Pulihkan file config/compose (bandingkan dulu dengan kondisi sekarang)
 ls /tmp/restore/home/server/homelab/...
@@ -291,7 +302,7 @@ Database:
 ```bash
 # PostgreSQL (custom format)
 docker exec -i lrcmis-db pg_restore -U lrcmis -d lrcmis --clean --if-exists \
-  < /tmp/restore/home/server/homelab-manager/backups/.../databases/postgres-lrcmis.dump
+  < /tmp/restore~/homelab-manager/backups/.../databases/postgres-lrcmis.dump
 # atau dari file dump di dalam arsip yang diekstrak:
 docker exec -i lrcmis-db pg_restore -U lrcmis -d lrcmis < postgres-lrcmis.dump
 
@@ -334,13 +345,13 @@ memakai `RandomizedDelaySec` agar tidak menumpuk.
 
 ### Instalasi (sekali)
 
-> Unit di repo memakai path `/home/server/homelab-manager`. Sesuaikan path di
+> Unit di repo memakai path `~/homelab-manager`. Sesuaikan path di
 > file unit dan perintah di bawah bila lokasi repo Anda berbeda.
 
 ```bash
 mkdir -p ~/.config/systemd/user
-ln -sf /home/server/homelab-manager/systemd/homelab-manager-*.service ~/.config/systemd/user/
-ln -sf /home/server/homelab-manager/systemd/homelab-manager-*.timer   ~/.config/systemd/user/
+ln -sf ~/homelab-manager/systemd/homelab-manager-*.service ~/.config/systemd/user/
+ln -sf ~/homelab-manager/systemd/homelab-manager-*.timer   ~/.config/systemd/user/
 systemctl --user daemon-reload
 ```
 
@@ -559,7 +570,7 @@ Batasan:
 | Timer tidak jalan | `loginctl show-user server -p Linger` harus `yes`; `homelab-manager timers`. |
 | Jam terasa salah | Sistem UTC; laporan/Telegram sudah dikonversi ke WIB. |
 
-Log lengkap: `/home/server/homelab-manager/logs/manager.log`.
+Log lengkap: `~/homelab-manager/logs/manager.log`.
 
 ---
 
@@ -597,24 +608,33 @@ Dashboard FastAPI + React ada di `web/` dan menyajikan monitoring, hasil checker
 riwayat backup, manajemen backup (storage/retensi/unggah/unduh/hapus/restore),
 serta editor jadwal empat timer Homelab Manager.
 
-Instalasi singkat:
+Cara yang disarankan di Arch Linux (membuat `.venv`, build frontend bila perlu,
+dan unit systemd user dinamis):
 
 ```bash
-cd /home/server/homelab-manager/web/backend
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+cd ~/homelab-manager
+./hm start
+./hm status
+./hm stop
+```
 
-cd ../frontend
+Setup manual tanpa `hm` (konfigurasi baru dibuat dari template; file yang sudah
+ada tidak ditimpa):
+
+```bash
+cd ~/homelab-manager
+python3 -m venv .venv
+.venv/bin/pip install -r web/backend/requirements.txt
+
+cd web/frontend
 npm install
 npm run build
-
-cd ../config
-cp web.env.example web.env
+cd ../../web/config
+cp web.env.example web.env   # hanya bila belum ada
 chmod 600 web.env
 ```
 
-Aktifkan sebagai service user (berjalan di latar belakang dan otomatis setelah
-reboot):
+Lalu jalankan sebagai service user (unit dibuat otomatis oleh `./hm start`):
 
 ```bash
 systemctl --user daemon-reload
