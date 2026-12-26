@@ -1,20 +1,24 @@
-"""systemd user timer status and safe schedule administration.
+"""Timer status and safe schedule administration.
 
-Only the four Homelab Manager units below can ever be touched.  Schedule edits
-are written as drop-ins (``50-dashboard.conf``) so the base unit files stay
-untouched, and ``dockge-sync-stacks`` is never referenced.
+Only the four Homelab Manager timers below can ever be touched.  Schedule
+edits are written as drop-ins (``50-dashboard.conf``) so the base unit files
+stay untouched, and ``dockge-sync-stacks`` is never referenced.
+
+External systemd access lives behind :class:`BaseSchedulerProvider`; on
+Windows development an explicit mock provider simulates timers.
 """
 
 from __future__ import annotations
 
-import os
 import pathlib
 import re
 import threading
 from datetime import datetime, timezone
 
-from ..config import SYSTEMD_USER_DIR, config_value, get_settings
-from . import audit, commands
+from ..config import config_value, get_settings
+from ..core.exceptions import SchedulerError
+from ..infrastructure.providers.factory import scheduler_provider
+from . import audit
 
 UNITS = [
     ("homelab-manager-arch.timer", "homelab-manager-arch.service", "Arch Linux updates", "arch"),
@@ -53,21 +57,16 @@ def _epoch(value: str | None) -> int | None:
     return None
 
 
+def _provider():
+    return scheduler_provider()
+
+
 def _show(unit: str, props: list[str]) -> dict:
-    result = commands.run(
-        ["systemctl", "--user", "show", unit, "--timestamp=unix", *[f"--property={p}" for p in props]],
-        timeout=8,
-    )
-    data: dict[str, str] = {}
-    if result["ok"]:
-        for line in result["stdout"].splitlines():
-            key, _, value = line.partition("=")
-            data[key] = value
-    return data
+    return _provider().show_unit(unit, props)
 
 
 def _dropin_path(unit: str) -> pathlib.Path:
-    return SYSTEMD_USER_DIR / f"{unit}.d" / _DROPIN_NAME
+    return pathlib.Path(_provider().dropin_path(unit))
 
 
 def _parse_calendar(calendar: str | None) -> dict:
@@ -131,7 +130,8 @@ def _unit(key: str):
 
 def preview_schedule(key: str, frequency: str, time_value: str, weekday: str | None) -> dict:
     unit, _, label, _ = _unit(key)
-    info = _show(unit, ["TimersCalendar", "UnitFileState", "ActiveState"])
+    provider = _provider()
+    info = provider.show_unit(unit, ["TimersCalendar", "UnitFileState", "ActiveState"])
     calendar_match = _CAL_RE.search(info.get("TimersCalendar", ""))
     current = calendar_match.group(1).strip() if calendar_match else None
     proposed = validate_schedule(frequency, time_value, weekday)
@@ -142,8 +142,9 @@ def preview_schedule(key: str, frequency: str, time_value: str, weekday: str | N
         "current": current,
         "current_parsed": _parse_calendar(current),
         "proposed": proposed,
-        "dropin": str(_dropin_path(unit)),
+        "dropin": provider.dropin_path(unit),
         "confirmation": f"Ubah jadwal {label} menjadi {proposed['summary']}?",
+        "provider_mode": provider.mode,
     }
 
 
@@ -158,12 +159,12 @@ def apply_schedule(
         raise ValueError("perubahan jadwal memerlukan konfirmasi")
     unit, _, label, _ = _unit(key)
     proposed = validate_schedule(frequency, time_value, weekday)
+    provider = _provider()
 
-    info = _show(unit, ["TimersCalendar", "ActiveState", "UnitFileState"])
+    info = provider.show_unit(unit, ["TimersCalendar", "ActiveState", "UnitFileState"])
     calendar_match = _CAL_RE.search(info.get("TimersCalendar", ""))
     previous = calendar_match.group(1).strip() if calendar_match else None
 
-    path = _dropin_path(unit)
     content = (
         "# Managed by the Homelab Manager dashboard.\n"
         "# Overrides OnCalendar without editing the base unit file.\n"
@@ -173,32 +174,16 @@ def apply_schedule(
     )
     with _lock:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".conf.tmp")
-            tmp.write_text(content, encoding="utf-8")
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, path)
-        except OSError as exc:
-            raise ValueError(f"tidak dapat menulis drop-in timer: {exc}") from exc
+            path = provider.write_dropin(unit, content)
+            provider.daemon_reload()
+            restarted = False
+            if info.get("ActiveState") == "active":
+                provider.restart(unit)
+                restarted = True
+        except SchedulerError as exc:
+            raise ValueError(str(exc)) from exc
 
-        reload_result = commands.run(["systemctl", "--user", "daemon-reload"], timeout=15)
-        if not reload_result["ok"]:
-            raise ValueError(
-                "drop-in ditulis tetapi daemon-reload gagal: "
-                + (reload_result["stderr"] or "").strip()[:200]
-            )
-
-        restarted = False
-        if info.get("ActiveState") == "active":
-            restart = commands.run(["systemctl", "--user", "restart", unit], timeout=20)
-            if not restart["ok"]:
-                raise ValueError(
-                    "jadwal ditulis tetapi restart timer gagal: "
-                    + (restart["stderr"] or "").strip()[:200]
-                )
-            restarted = True
-
-    refreshed = _show(unit, ["TimersCalendar", "NextElapseUSecRealtime", "ActiveState"])
+    refreshed = provider.show_unit(unit, ["TimersCalendar", "NextElapseUSecRealtime", "ActiveState"])
     calendar_match = _CAL_RE.search(refreshed.get("TimersCalendar", ""))
     audit.record(
         "scheduler-schedule",
@@ -215,9 +200,10 @@ def apply_schedule(
         "calendar": calendar_match.group(1).strip() if calendar_match else proposed["calendar"],
         "proposed": proposed,
         "restarted": restarted,
-        "dropin": str(path),
+        "dropin": path,
         "next_trigger": _epoch(refreshed.get("NextElapseUSecRealtime")),
         "active": refreshed.get("ActiveState") == "active",
+        "provider_mode": provider.mode,
     }
 
 
@@ -225,13 +211,12 @@ def set_enabled(key: str, enabled: bool, confirm: bool = False) -> dict:
     if not confirm:
         raise ValueError("perubahan status timer memerlukan konfirmasi")
     unit, _, label, _ = _unit(key)
-    action = "enable" if enabled else "disable"
-    result = commands.run(["systemctl", "--user", action, "--now", unit], timeout=25)
-    if not result["ok"]:
-        raise ValueError(
-            f"gagal {action} {unit}: " + (result["stderr"] or result["stdout"] or "").strip()[:200]
-        )
-    info = _show(unit, ["ActiveState", "UnitFileState", "NextElapseUSecRealtime", "TimersCalendar"])
+    provider = _provider()
+    try:
+        provider.set_enabled_now(unit, enabled)
+    except SchedulerError as exc:
+        raise ValueError(str(exc)) from exc
+    info = provider.show_unit(unit, ["ActiveState", "UnitFileState", "NextElapseUSecRealtime", "TimersCalendar"])
     calendar_match = _CAL_RE.search(info.get("TimersCalendar", ""))
     audit.record("scheduler-toggle", key=key, unit=unit, enabled=enabled)
     return {
@@ -243,14 +228,16 @@ def set_enabled(key: str, enabled: bool, confirm: bool = False) -> dict:
         "enabled_state": info.get("UnitFileState") or "unknown",
         "schedule": calendar_match.group(1).strip() if calendar_match else None,
         "next_trigger": _epoch(info.get("NextElapseUSecRealtime")),
+        "provider_mode": provider.mode,
     }
 
 
 def snapshot() -> dict:
     now = int(datetime.now(timezone.utc).timestamp())
+    provider = _provider()
     timers = []
     for unit, service, label, key in UNITS:
-        info = _show(
+        info = provider.show_unit(
             unit,
             [
                 "Description",
@@ -263,7 +250,7 @@ def snapshot() -> dict:
                 "DropInPaths",
             ],
         )
-        svc = _show(
+        svc = provider.show_unit(
             service,
             ["ActiveState", "Result", "ExecMainStatus", "ExecMainExitTimestamp"],
         )
@@ -271,7 +258,7 @@ def snapshot() -> dict:
         next_ts = _epoch(info.get("NextElapseUSecRealtime"))
         last_ts = _epoch(info.get("LastTriggerUSec"))
         schedule = calendar_match.group(1).strip() if calendar_match else None
-        dropin = _dropin_path(unit)
+        dropin = pathlib.Path(provider.dropin_path(unit))
 
         timers.append(
             {
@@ -301,7 +288,7 @@ def snapshot() -> dict:
                     else None
                 ),
                 "editable": True,
-                "has_override": dropin.is_file(),
+                "has_override": provider.has_dropin(unit),
                 "override_path": str(dropin),
             }
         )
@@ -311,6 +298,7 @@ def snapshot() -> dict:
         "now": now,
         "available": any(timer["active_state"] != "unknown" for timer in timers),
         "editable": True,
+        "provider_mode": provider.mode,
         "allowed_units": [item[0] for item in UNITS],
         "timezone": config_value("general", "timezone", "Asia/Jakarta"),
         "settings": {"poll_ms": get_settings().poll_ms},

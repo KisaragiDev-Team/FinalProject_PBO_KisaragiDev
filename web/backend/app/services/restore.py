@@ -28,6 +28,7 @@ from ..config import (
     config_value,
     get_settings,
 )
+from ..core.compression import open_zstd_reader
 from . import audit, backups, commands, runner
 
 SERVER_ROOT = pathlib.Path("/home/server")
@@ -55,10 +56,14 @@ def _fresh_state() -> dict:
 def _compose_map(manifest: dict) -> dict[str, pathlib.Path]:
     mapping: dict[str, pathlib.Path] = {}
     for item in manifest.get("compose_files") or []:
-        path = pathlib.Path(str(item))
-        if not path.is_absolute():
+        raw = str(item)
+        path = pathlib.Path(raw)
+        # Archive manifests come from Linux and always use POSIX absolute
+        # paths.  Windows treats "/home/..." as drive-relative, so accept the
+        # explicit leading slash as absolute there as well.
+        if not (path.is_absolute() or raw.startswith("/")):
             raise ValueError(f"compose_files memuat path non-absolut: {item}")
-        name = path.parent.name
+        name = pathlib.PurePosixPath(raw.replace("\\", "/")).parent.name
         if name in mapping and mapping[name] != path:
             raise ValueError(f"nama project compose ganda di manifest: {name}")
         mapping[name] = path
@@ -83,10 +88,16 @@ def _destination_for(member: str, compose_map: dict[str, pathlib.Path]) -> pathl
         return target
 
     if member.startswith("env/"):
-        relative = member[len("env/") :]
+        relative = member[len("env/") :].replace("\\", "/")
         if relative.startswith("home/server/"):
             relative = relative[len("home/server/") :]
-        if not relative or relative.startswith("/"):
+        parts = relative.split("/")
+        if (
+            not relative
+            or relative.startswith("/")
+            or any(part in ("", ".", "..") for part in parts)
+            or re.match(r"^[A-Za-z]:", relative)
+        ):
             raise ValueError(f"env tidak valid: {member}")
         return SERVER_ROOT / relative
 
@@ -474,11 +485,9 @@ def _safety_backup(emit, timeout: int) -> tuple[str | None, str | None]:
 
 
 def _extract_archive(path: pathlib.Path, staging: pathlib.Path, emit) -> None:
-    from compression import zstd
-
     count = 0
     try:
-        with zstd.ZstdFile(path, "rb") as compressed:
+        with open_zstd_reader(path) as compressed:
             with tarfile.open(fileobj=compressed, mode="r|") as archive:
                 for member in archive:
                     normalized = backups._normalize_member(member.name)

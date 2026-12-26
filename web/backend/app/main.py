@@ -11,6 +11,17 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from . import __version__
 from .api import actions, backups, health, logs, scheduler, settings as settings_api, system, updates
 from .config import DATA_DIR, RESTORE_DIR, WEB_LOG_DIR, get_settings
+from .core.exceptions import (
+    AuthorizationError,
+    BackupError,
+    ConfigurationError,
+    HomelabManagerError,
+    PersistenceError,
+    ProviderUnavailableError,
+    ResourceNotFoundError,
+    RestoreError,
+    SchedulerError,
+)
 from .services import metrics
 
 settings = get_settings()
@@ -47,6 +58,31 @@ app = FastAPI(
     openapi_url=None,
     lifespan=lifespan,
 )
+
+
+_EXCEPTION_STATUS: tuple[tuple[type[HomelabManagerError], int], ...] = (
+    (ResourceNotFoundError, 404),
+    (AuthorizationError, 403),
+    (ConfigurationError, 503),
+    (ProviderUnavailableError, 503),
+    (SchedulerError, 503),
+    (PersistenceError, 500),
+    (BackupError, 500),
+    (RestoreError, 500),
+)
+
+
+def _register_exception_handlers(application: FastAPI) -> None:
+    for error_type, status_code in _EXCEPTION_STATUS:
+        application.add_exception_handler(
+            error_type,
+            lambda request, exc, code=status_code: JSONResponse(
+                {"detail": str(exc) or type(exc).__name__}, status_code=code
+            ),
+        )
+
+
+_register_exception_handlers(app)
 
 
 @app.middleware("http")

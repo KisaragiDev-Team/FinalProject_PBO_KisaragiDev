@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
+from typing import Mapping
 
 from ...core.exceptions import ProviderUnavailableError
 from ...domain.interfaces import BaseContainerProvider
 
 
 class RealDockerProvider(BaseContainerProvider):
+    """Query the local Docker CLI without changing containers or images."""
+
     def list_containers(self) -> list[dict]:
         executable = shutil.which("docker")
         if not executable:
@@ -26,8 +30,7 @@ class RealDockerProvider(BaseContainerProvider):
             raise ProviderUnavailableError("Docker CLI could not be queried") from exc
         if result.returncode != 0:
             raise ProviderUnavailableError("Docker daemon is unavailable")
-        containers = []
-        import json
+        containers: list[dict] = []
         for line in result.stdout.splitlines():
             if line.strip():
                 try:
@@ -36,20 +39,34 @@ class RealDockerProvider(BaseContainerProvider):
                     continue
         return containers
 
-    def health_status(self) -> dict:
-        try:
-            containers = self.list_containers()
-        except ProviderUnavailableError:
-            raise
+    def health_status(self) -> Mapping[str, object]:
+        containers = self.list_containers()
         return {"available": True, "mode": "real", "containers": len(containers)}
 
 
 class MockDockerProvider(BaseContainerProvider):
+    """Explicit mock data for Windows development and automated tests."""
+
     def list_containers(self) -> list[dict]:
         return [
-            {"Names": "mock-homelab", "State": "running", "Status": "mocked", "Image": "mock/image:latest"},
-            {"Names": "mock-database", "State": "running", "Status": "mocked", "Image": "mock/postgres:latest"},
+            {
+                "Names": "mock-homelab",
+                "State": "running",
+                "Status": "mocked",
+                "Image": "mock/homelab-manager:latest",
+            },
+            {
+                "Names": "mock-database",
+                "State": "running",
+                "Status": "mocked",
+                "Image": "mock/postgres:17",
+            },
         ]
 
-    def health_status(self) -> dict:
-        return {"available": True, "mode": "mock", "containers": 2, "note": "Explicit development mock data"}
+    def health_status(self) -> Mapping[str, object]:
+        return {
+            "available": True,
+            "mode": "mock",
+            "containers": 2,
+            "note": "Explicit development mock data",
+        }

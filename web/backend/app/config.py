@@ -2,6 +2,12 @@
 
 Deployment settings come from environment variables (optionally seeded from
 ``web/config/web.env``).  Nothing here reads or exposes secrets.
+
+Runtime state is kept outside the source tree by default whenever
+``HM_WEB_RUNTIME_DIR`` or ``HM_MANAGER_RUNTIME_DIR`` is set (``hm start`` sets
+it to an XDG data directory).  Existing installations that still have data in
+the legacy in-repo locations keep working because ``_legacy_or_runtime`` only
+prefers the runtime location when the legacy path does not exist yet.
 """
 
 from __future__ import annotations
@@ -14,22 +20,9 @@ from functools import lru_cache
 
 WEB_DIR = pathlib.Path(__file__).resolve().parents[2]
 PROJECT_ROOT = WEB_DIR.parent
-
-MANAGER_CONFIG = PROJECT_ROOT / "config" / "manager.conf"
-STATE_FILE = PROJECT_ROOT / "state" / "state.json"
-LOG_FILE = PROJECT_ROOT / "logs" / "manager.log"
-BACKUP_ROOT = PROJECT_ROOT / "backups"
-DISPATCHER = PROJECT_ROOT / "bin" / "homelab-manager"
-
-DATA_DIR = WEB_DIR / "data"
-METRICS_DB = DATA_DIR / "metrics.sqlite"
-WEB_LOG_DIR = WEB_DIR / "logs"
-RESTORE_DIR = DATA_DIR / "restore"
-AUDIT_LOG = DATA_DIR / "audit.log"
-
-SYSTEMD_USER_DIR = pathlib.Path.home() / ".config" / "systemd" / "user"
-
 ENV_FILE = WEB_DIR / "config" / "web.env"
+MANAGER_CONFIG = PROJECT_ROOT / "config" / "manager.conf"
+DISPATCHER = PROJECT_ROOT / "bin" / "homelab-manager"
 
 
 def load_env_file(path: pathlib.Path = ENV_FILE) -> None:
@@ -51,6 +44,123 @@ def load_env_file(path: pathlib.Path = ENV_FILE) -> None:
         value = value.strip().strip('"').strip("'")
         if key:
             os.environ.setdefault(key, value)
+
+
+load_env_file()
+
+
+def _runtime_base() -> pathlib.Path:
+    raw = (
+        os.environ.get("HM_WEB_RUNTIME_DIR")
+        or os.environ.get("HM_MANAGER_RUNTIME_DIR")
+        or ""
+    ).strip()
+    if not raw:
+        return PROJECT_ROOT
+    try:
+        return pathlib.Path(raw).expanduser().resolve()
+    except OSError:
+        return pathlib.Path(raw).expanduser()
+
+
+RUNTIME_DIR = _runtime_base()
+RUNTIME_ENABLED = RUNTIME_DIR != PROJECT_ROOT
+
+
+def _legacy_or_runtime(relative: str | pathlib.Path) -> pathlib.Path:
+    """Resolve a relative manager path without hiding legacy data.
+
+    With a runtime directory configured, new installations store data under
+    the runtime directory.  If the legacy location inside the repository
+    already exists and the runtime copy does not, the legacy path wins so
+    existing users do not lose state, backups, logs or metrics.
+    """
+    rel = pathlib.Path(relative)
+    legacy = PROJECT_ROOT / rel
+    if not RUNTIME_ENABLED:
+        return legacy
+    runtime = RUNTIME_DIR / rel
+    if runtime.exists() or not legacy.exists():
+        return runtime
+    return legacy
+
+
+def _manager_config_reader() -> configparser.ConfigParser:
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(MANAGER_CONFIG, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return configparser.ConfigParser(interpolation=None)
+    return parser
+
+
+def _manager_default(section: str, key: str, default: str) -> str:
+    return _manager_config_reader().get(section, key, fallback=default)
+
+
+def resolve_manager_path(value: str) -> pathlib.Path:
+    """Resolve a path from ``manager.conf`` relative to the right base.
+
+    Absolute paths are used as-is.  Relative paths follow the same
+    legacy-vs-runtime rule as :func:`_legacy_or_runtime`, mirroring
+    ``scripts/lib/common.root_path``.
+    """
+    path = pathlib.Path(os.path.expanduser(value))
+    if path.is_absolute():
+        return path
+    return _legacy_or_runtime(path)
+
+
+# --- state and log paths (shared with the maintenance scripts) --------------
+STATE_FILE = resolve_manager_path(
+    _manager_default("general", "state_file", "state/state.json")
+)
+LOG_FILE = resolve_manager_path(
+    _manager_default("general", "log_file", "logs/manager.log")
+)
+
+
+def enable_private_dir(directory: pathlib.Path) -> None:
+    """Create a directory and restrict it to the current user when possible."""
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        directory.chmod(0o700)
+    except OSError:
+        pass
+
+
+# --- runtime data directory (metrics DB, audit, restore staging) -----------
+def _data_dir() -> pathlib.Path:
+    raw = os.environ.get("HM_WEB_DATA_DIR", "").strip()
+    if raw:
+        return pathlib.Path(raw).expanduser()
+    if RUNTIME_ENABLED:
+        return RUNTIME_DIR / "data"
+    legacy = WEB_DIR / "data"
+    if legacy.exists():
+        return legacy
+    return PROJECT_ROOT / "var" / "data"
+
+
+def _web_log_dir() -> pathlib.Path:
+    raw = os.environ.get("HM_WEB_LOG_DIR", "").strip()
+    if raw:
+        return pathlib.Path(raw).expanduser()
+    if RUNTIME_ENABLED:
+        return RUNTIME_DIR / "logs"
+    legacy = WEB_DIR / "logs"
+    if legacy.exists():
+        return legacy
+    return PROJECT_ROOT / "var" / "logs"
+
+
+DATA_DIR = _data_dir()
+METRICS_DB = DATA_DIR / "metrics.sqlite"
+WEB_LOG_DIR = _web_log_dir()
+RESTORE_DIR = DATA_DIR / "restore"
+AUDIT_LOG = DATA_DIR / "audit.log"
+
+SYSTEMD_USER_DIR = pathlib.Path.home() / ".config" / "systemd" / "user"
 
 
 def _env_str(name: str, default: str) -> str:
@@ -75,20 +185,26 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _env_paths(name: str, default: list[str]) -> list[pathlib.Path]:
+def _env_paths(name: str, default: list[pathlib.Path]) -> list[pathlib.Path]:
     raw = os.environ.get(name, "").strip()
     if not raw:
-        return [pathlib.Path(item) for item in default]
+        return list(default)
     paths = []
     for item in raw.split(os.pathsep):
         item = item.strip()
         if item:
             paths.append(pathlib.Path(item).expanduser())
-    return paths or [pathlib.Path(item) for item in default]
+    return paths or list(default)
 
 
-def _default_backup_roots() -> list[str]:
-    return [str(PROJECT_ROOT / "backups")]
+def _default_backup_roots() -> list[pathlib.Path]:
+    return [resolve_manager_path("backups")]
+
+
+def _default_restore_prefix() -> pathlib.Path:
+    if os.name == "nt":
+        return _runtime_base() / "restore-root"
+    return pathlib.Path("/")
 
 
 @dataclass(frozen=True)
@@ -118,9 +234,13 @@ class Settings:
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     load_env_file()
-    dist = pathlib.Path(
-        _env_str("HM_WEB_FRONTEND_DIST", str(WEB_DIR / "frontend" / "dist"))
-    ).expanduser()
+    configured_dist = _env_str("HM_WEB_FRONTEND_DIST", "").strip()
+    dist = (
+        pathlib.Path(configured_dist).expanduser()
+        if configured_dist
+        else WEB_DIR / "frontend" / "dist"
+    )
+    restore_prefix = os.environ.get("HM_WEB_RESTORE_ROOT_PREFIX", "").strip()
     return Settings(
         host=_env_str("HM_WEB_HOST", "0.0.0.0"),
         port=_env_int("HM_WEB_PORT", 8090, 1),
@@ -137,23 +257,29 @@ def get_settings() -> Settings:
         command_timeout_backup=_env_int("HM_WEB_TIMEOUT_BACKUP", 3600, 60),
         action_cooldown_seconds=_env_int("HM_WEB_ACTION_COOLDOWN", 60, 0),
         upload_max_mb=_env_int("HM_WEB_UPLOAD_MAX_MB", 512, 1),
-        restore_root_prefix=pathlib.Path(
-            os.environ.get("HM_WEB_RESTORE_ROOT_PREFIX", "") or "/"
-        ).expanduser(),
+        restore_root_prefix=(
+            pathlib.Path(restore_prefix).expanduser()
+            if restore_prefix
+            else _default_restore_prefix()
+        ),
     )
 
 
 def backup_roots() -> list[pathlib.Path]:
     """Allow-listed storage roots, normalised and de-duplicated.
 
-    ``HM_WEB_BACKUP_ROOTS`` is a ``:``-separated list.  When unset only the
-    project ``backups`` directory is allowed.  Absolute paths are required so
-    the set cannot change with the process working directory.
+    ``HM_WEB_BACKUP_ROOTS`` is an ``os.pathsep``-separated list.  When unset the
+    configured ``backup.backup_root`` (or the runtime ``backups`` directory) is
+    the only allowed root.  Absolute paths are required so the set cannot
+    change with the process working directory.
     """
     result: list[pathlib.Path] = []
     seen: set[str] = set()
     for path in _env_paths("HM_WEB_BACKUP_ROOTS", _default_backup_roots()):
-        candidate = path.resolve()
+        try:
+            candidate = path.resolve()
+        except OSError:
+            continue
         if not candidate.is_absolute():
             continue
         key = str(candidate)
@@ -188,12 +314,6 @@ def load_manager_config() -> dict:
 
 def config_value(section: str, key: str, default: str = "") -> str:
     return load_manager_config().get(section, {}).get(key, default)
-
-
-def resolve_manager_path(value: str) -> pathlib.Path:
-    """Mirror ``scripts/lib/common.root_path`` for manager.conf paths."""
-    path = pathlib.Path(os.path.expanduser(value))
-    return path if path.is_absolute() else PROJECT_ROOT / path
 
 
 def active_backup_root() -> pathlib.Path:

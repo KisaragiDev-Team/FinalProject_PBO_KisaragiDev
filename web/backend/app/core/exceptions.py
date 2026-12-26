@@ -1,4 +1,8 @@
-"""Domain exceptions with safe, user-facing messages."""
+"""Domain exceptions with safe, user-facing messages.
+
+Services and providers raise these instead of leaking implementation details
+or swallowing errors with bare ``except Exception: pass`` blocks.
+"""
 
 
 class HomelabManagerError(Exception):
@@ -11,6 +15,14 @@ class ConfigurationError(HomelabManagerError):
 
 class ProviderUnavailableError(HomelabManagerError):
     """A platform provider cannot be reached in the current environment."""
+
+
+class NotificationError(HomelabManagerError):
+    """A notification channel failed to deliver a message."""
+
+
+class SchedulerError(HomelabManagerError):
+    """Scheduler provider could not read or modify a timer."""
 
 
 class ResourceNotFoundError(HomelabManagerError):
@@ -27,3 +39,7 @@ class RestoreError(HomelabManagerError):
 
 class AuthorizationError(HomelabManagerError):
     """Operation is not authorized."""
+
+
+class PersistenceError(HomelabManagerError):
+    """SQLite persistence operation failed."""

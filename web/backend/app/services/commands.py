@@ -16,23 +16,54 @@ PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
 def base_env() -> dict[str, str]:
-    """Minimal, predictable environment for child processes."""
+    """Predictable environment for child processes across POSIX and Windows.
+
+    POSIX keeps a minimal environment for maintenance commands.  Windows
+    inherits the variables required to locate executables and user
+    directories; no secret variable is copied explicitly (callers never pass
+    request data to child processes).
+    """
+    if os.name == "nt":
+        keep = {
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "PATH",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "USERNAME",
+        }
+        env = {key: value for key, value in os.environ.items() if key in keep}
+        env.setdefault("HOME", os.environ.get("USERPROFILE", ""))
+        return env
+
     env = {
-        "PATH": "/usr/local/bin:/usr/bin:/bin",
-        "HOME": os.environ.get("HOME", "/home/server"),
-        "USER": os.environ.get("USER", "server"),
-        "LOGNAME": os.environ.get("LOGNAME", "server"),
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", ""),
+        "USER": os.environ.get("USER", ""),
+        "LOGNAME": os.environ.get("LOGNAME", ""),
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
     }
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
-    if not runtime_dir:
-        uid = os.getuid()
-        candidate = f"/run/user/{uid}"
+    if not runtime_dir and hasattr(os, "getuid"):
+        candidate = f"/run/user/{os.getuid()}"
         if os.path.isdir(candidate):
             runtime_dir = candidate
     if runtime_dir:
         env["XDG_RUNTIME_DIR"] = runtime_dir
+    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "HM_WEB_RUNTIME_DIR", "HM_MANAGER_RUNTIME_DIR"):
+        value = os.environ.get(key)
+        if value:
+            env[key] = value
     return env
 
 

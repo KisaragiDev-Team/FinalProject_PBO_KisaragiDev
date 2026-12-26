@@ -9,7 +9,6 @@ Tidak pernah mencetak token/secret ke stdout, log, atau Telegram.
 from __future__ import annotations
 
 import configparser
-import fcntl
 import hashlib
 import json
 import os
@@ -22,6 +21,11 @@ import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+try:  # POSIX advisory locks; msvcrt fallback keeps the module importable.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 MANAGER_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = MANAGER_ROOT / "config" / "manager.conf"
@@ -41,9 +45,28 @@ def load_config(path: str | Path | None = None) -> configparser.ConfigParser:
     return cfg
 
 
+def runtime_base() -> Path:
+    raw = (
+        os.environ.get("HM_MANAGER_RUNTIME_DIR")
+        or os.environ.get("HM_WEB_RUNTIME_DIR")
+        or ""
+    ).strip()
+    if not raw:
+        return MANAGER_ROOT
+    return Path(raw).expanduser().resolve()
+
+
 def root_path(cfg: configparser.ConfigParser, value: str) -> Path:
+    """Resolve a config path without hiding data from existing installs."""
     p = Path(os.path.expanduser(value))
-    return p if p.is_absolute() else MANAGER_ROOT / p
+    if p.is_absolute():
+        return p
+    base = runtime_base()
+    legacy = MANAGER_ROOT / p
+    if base == MANAGER_ROOT:
+        return legacy
+    runtime = base / p
+    return runtime if (runtime.exists() or not legacy.exists()) else legacy
 
 
 def timezone(cfg: configparser.ConfigParser) -> ZoneInfo:
@@ -299,17 +322,19 @@ def memory_text() -> str:
 
 
 def disk_text(path: str = "/") -> str:
-    st = os.statvfs(path)
-    total = st.f_blocks * st.f_frsize
-    free = st.f_bavail * st.f_frsize
-    used = total - st.f_bfree * st.f_frsize
-    pct = (used / (used + free) * 100) if (used + free) else 0
+    import shutil
+
+    usage = shutil.disk_usage(path)
+    total, free = usage.total, usage.free
+    used = usage.used
+    pct = usage.percent
     return f"{human_size(used)} / {human_size(total)} ({pct:.0f}%), bebas {human_size(free)}"
 
 
 def disk_free_bytes(path: str = "/") -> int:
-    st = os.statvfs(path)
-    return st.f_bavail * st.f_frsize
+    import shutil
+
+    return shutil.disk_usage(path).free
 
 
 def docker_containers() -> list[dict]:
@@ -386,6 +411,8 @@ class FileLock:
 
     def __enter__(self):
         self._fh = open(self.path, "w", encoding="utf-8")
+        if fcntl is None:  # pragma: no cover - Windows development only
+            return self
         try:
             fcntl.flock(self._fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -396,11 +423,10 @@ class FileLock:
 
     def __exit__(self, *exc):
         if self._fh:
-            fcntl.flock(self._fh, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(self._fh, fcntl.LOCK_UN)
             self._fh.close()
 
 
 def temp_dir(prefix: str) -> str:
-    base = Path("/tmp/opencode")
-    base.mkdir(parents=True, exist_ok=True)
-    return tempfile.mkdtemp(prefix=prefix, dir=str(base))
+    return tempfile.mkdtemp(prefix=prefix)
