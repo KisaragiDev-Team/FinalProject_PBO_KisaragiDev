@@ -1,16 +1,20 @@
 [Unit]
 Description=Homelab Manager — web dashboard
-Documentation=file:///home/server/homelab-manager/web/README.md
+Documentation=file://%h/homelab-manager/web/README.md
 After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
-# This is a systemd *user* unit: it runs as `server` through user@1000.service.
-# There is deliberately no User= directive (user units always run as that user).
+# Reference unit for a checkout at ~/homelab-manager. `./hm start` generates
+# the real unit dynamically from the repository location, venv and runtime
+# directory; prefer `./hm start` over symlinking this file.
+# This is a systemd *user* unit; there is no User= directive.
 Type=simple
-WorkingDirectory=/home/server/homelab-manager/web/backend
-EnvironmentFile=/home/server/homelab-manager/web/config/web.env
-ExecStart=/home/server/homelab-manager/web/backend/.venv/bin/python -m app
+WorkingDirectory=%h/homelab-manager/web/backend
+EnvironmentFile=%h/homelab-manager/web/config/web.env
+Environment=HM_WEB_RUNTIME_DIR=%h/.local/share/homelab-manager
+Environment=HM_MANAGER_RUNTIME_DIR=%h/.local/share/homelab-manager
+ExecStart=%h/homelab-manager/.venv/bin/python -m app
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15
@@ -28,7 +32,7 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 # The app must read the manager tree and may write only runtime data and the
 # explicitly managed integration points below.
-ReadWritePaths=/home/server/homelab-manager /home/server/.config/systemd/user /home/server/dockge /home/server/homelab /home/server/gubay
+ReadWritePaths=%h/homelab-manager %h/.local/share/homelab-manager %h/.config/systemd/user %h/homelab-manager/backups %h/homelab-manager/state %h/homelab-manager/logs %h/homelab-manager/web/data %h/homelab-manager/web/logs
 
 [Install]
 WantedBy=default.target

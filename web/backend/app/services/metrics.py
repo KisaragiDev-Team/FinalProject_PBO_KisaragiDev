@@ -1,16 +1,22 @@
-"""Lightweight CPU / RAM history sampler (stdlib only).
+"""CPU / RAM history sampler backed by a provider and SQLite repository.
 
-Samples are written to a local SQLite database every ``HM_WEB_METRICS_INTERVAL``
-seconds and pruned after ``HM_WEB_METRICS_RETENTION_DAYS`` days.  No external
-dependency (psutil) is required; values come straight from ``/proc``.
+``MetricsStore`` is an application service: it asks a
+:class:`BaseSystemProvider` for a :class:`SystemMetrics` snapshot, persists
+collectable samples through :class:`MetricsRepository`, and serves aggregated
+history to the API.  No ``/proc`` parsing or SQL lives in this module.
 """
 
 from __future__ import annotations
 
 import pathlib
-import sqlite3
 import threading
 import time
+
+from ..core.exceptions import PersistenceError, ProviderUnavailableError
+from ..domain.interfaces import BaseSystemProvider
+from ..domain.models import SystemMetrics
+from ..infrastructure.database.metrics_repository import MetricsRepository
+from ..infrastructure.providers.factory import system_provider
 
 RANGES = {
     "1h": (3600, 30),
@@ -19,58 +25,35 @@ RANGES = {
 }
 
 
-def _read_cpu_times() -> tuple[int, int]:
-    with open("/proc/stat", "r", encoding="utf-8") as handle:
-        fields = handle.readline().split()
-    values = [int(v) for v in fields[1:]]
-    idle = values[3] + (values[4] if len(values) > 4 else 0)
-    return idle, sum(values)
-
-
-def _read_mem() -> tuple[int, int]:
-    info: dict[str, int] = {}
-    with open("/proc/meminfo", "r", encoding="utf-8") as handle:
-        for line in handle:
-            key, _, rest = line.partition(":")
-            try:
-                info[key] = int(rest.strip().split()[0]) * 1024
-            except (IndexError, ValueError):
-                continue
-    total = info.get("MemTotal", 0)
-    available = info.get("MemAvailable", info.get("MemFree", 0))
-    return max(total - available, 0), total
-
-
 class MetricsStore:
-    def __init__(self, path: pathlib.Path, interval: int, retention_days: int) -> None:
+    def __init__(
+        self,
+        path: pathlib.Path,
+        interval: int,
+        retention_days: int,
+        provider: BaseSystemProvider | None = None,
+        repository: MetricsRepository | None = None,
+    ) -> None:
         self.path = path
         self.interval = interval
         self.retention_seconds = retention_days * 86400
+        self._repository = repository or MetricsRepository(path)
+        self._provider = provider
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._last_cpu: tuple[int, int] | None = None
         self._last_prune = 0.0
 
-    # -- setup ---------------------------------------------------------
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=5)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
+    @property
+    def repository(self) -> MetricsRepository:
+        return self._repository
+
+    def _get_provider(self) -> BaseSystemProvider:
+        if self._provider is not None:
+            return self._provider
+        return system_provider()
 
     def init_db(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS samples (
-                    ts        INTEGER PRIMARY KEY,
-                    cpu       REAL NOT NULL,
-                    mem_used  INTEGER NOT NULL,
-                    mem_total INTEGER NOT NULL
-                )
-                """
-            )
+        self._repository.initialize()
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -87,61 +70,38 @@ class MetricsStore:
 
     # -- sampling ------------------------------------------------------
     def _loop(self) -> None:
-        # Prime the CPU counters so the first stored point is meaningful.
-        try:
-            first = _read_cpu_times()
-            time.sleep(0.5)
-            self._last_cpu = first
-        except OSError:
-            self._last_cpu = None
-
         while not self._stop.is_set():
-            try:
-                self._sample_once()
-            except (OSError, sqlite3.Error):
-                pass
+            self.sample_once()
             self._stop.wait(self.interval)
 
-    def _sample_once(self) -> None:
+    def sample_once(self) -> bool:
+        """Collect and persist one sample; returns True when stored."""
+        try:
+            metrics: SystemMetrics = self._get_provider().get_metrics()
+        except ProviderUnavailableError:
+            return False
+        if not metrics.is_collectable:
+            return False
         now = int(time.time())
-        cpu_pct: float | None = None
         try:
-            idle, total = _read_cpu_times()
-            if self._last_cpu:
-                d_idle = idle - self._last_cpu[0]
-                d_total = total - self._last_cpu[1]
-                if d_total > 0:
-                    cpu_pct = round(max(0.0, min(100.0, 100.0 * (d_total - d_idle) / d_total)), 2)
-            self._last_cpu = (idle, total)
-        except OSError:
-            pass
-
-        try:
-            used, total_mem = _read_mem()
-        except OSError:
-            return
-        if cpu_pct is None or total_mem <= 0:
-            return
-
-        with self._connect() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO samples (ts, cpu, mem_used, mem_total) VALUES (?, ?, ?, ?)",
-                (now, cpu_pct, used, total_mem),
+            self._repository.replace_sample(
+                now,
+                round(float(metrics.cpu_percent or 0.0), 2),
+                int(metrics.memory_used_bytes or 0),
+                int(metrics.memory_total_bytes or 0),
             )
             if now - self._last_prune > 3600:
-                conn.execute(
-                    "DELETE FROM samples WHERE ts < ?", (now - self.retention_seconds,)
-                )
+                self._repository.prune(now - self.retention_seconds)
                 self._last_prune = now
+        except PersistenceError:
+            return False
+        return True
 
     # -- querying ------------------------------------------------------
     def latest(self) -> dict | None:
         try:
-            with self._connect() as conn:
-                row = conn.execute(
-                    "SELECT ts, cpu, mem_used, mem_total FROM samples ORDER BY ts DESC LIMIT 1"
-                ).fetchone()
-        except sqlite3.Error:
+            row = self._repository.latest()
+        except PersistenceError:
             return None
         if not row:
             return None
@@ -159,22 +119,8 @@ class MetricsStore:
         now = int(time.time())
         since = now - span
         try:
-            with self._connect() as conn:
-                rows = conn.execute(
-                    """
-                    SELECT (ts / ?) * ? AS b,
-                           AVG(cpu),
-                           AVG(mem_used),
-                           AVG(mem_total),
-                           COUNT(*)
-                    FROM samples
-                    WHERE ts >= ?
-                    GROUP BY b
-                    ORDER BY b
-                    """,
-                    (bucket, bucket, since),
-                ).fetchall()
-        except sqlite3.Error:
+            rows = self._repository.series(bucket, since)
+        except PersistenceError:
             rows = []
 
         points = []

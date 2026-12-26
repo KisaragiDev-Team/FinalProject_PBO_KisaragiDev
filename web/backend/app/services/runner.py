@@ -18,6 +18,7 @@ from collections import deque
 from datetime import datetime, timezone
 
 from ..config import DISPATCHER, PROJECT_ROOT, get_settings
+from ..infrastructure.providers.factory import provider_mode
 from . import commands
 
 MAX_LINES = 400
@@ -88,6 +89,20 @@ def _append(job: dict, line: str) -> None:
     job["lines"].append(line.rstrip("\n"))
 
 
+def maintenance_unavailable_reason() -> str | None:
+    """Explain why shell maintenance actions cannot run in this environment."""
+    if os.name == "nt":
+        return (
+            "maintenance actions require the Linux bash dispatcher and are not "
+            "available in native Windows development (mock provider mode)"
+        )
+    if provider_mode() == "mock":
+        return "maintenance actions are disabled while HM_WEB_PROVIDER_MODE=mock"
+    if not os.access(DISPATCHER, os.X_OK):
+        return f"dispatcher is not executable: {DISPATCHER}"
+    return None
+
+
 def _execute(job: dict, steps: list[list[str]], timeout: int) -> None:
     global _active
     proc: subprocess.Popen | None = None
@@ -96,6 +111,15 @@ def _execute(job: dict, steps: list[list[str]], timeout: int) -> None:
             job["status"] = "running"
             job["started_at"] = _now_iso()
             job["started_monotonic"] = time.monotonic()
+
+        blocked = maintenance_unavailable_reason()
+        if blocked:
+            _append(job, f"!! {blocked}")
+            with _lock:
+                job["exit_code"] = 126
+                job["status"] = "failed"
+                job["error"] = blocked
+            return
 
         exit_code = 0
         for argv in steps:

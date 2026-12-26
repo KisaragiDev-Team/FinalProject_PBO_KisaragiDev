@@ -26,10 +26,12 @@ from ..config import (
     get_settings,
     write_manager_values,
 )
+from ..core.compression import open_zstd_reader
+from ..domain.models import BackupArchive
 from . import audit, manager
 
 _lock = threading.Lock()
-_verify_cache: dict[str, tuple[int, int, dict]] = {}
+_verify_cache: dict[str, tuple[int, int, tuple[int, int] | None, dict]] = {}
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.tar\.zst$")
 _SUBDIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _KINDS = ("daily", "weekly")
@@ -77,13 +79,25 @@ def _verify(path: pathlib.Path) -> dict:
     except OSError as exc:
         return {"status": "error", "error": str(exc)}
     sidecar = path.with_name(path.name + ".sha256")
+    sidecar_sig: tuple[int, int] | None = None
+    if sidecar.is_file():
+        try:
+            sidecar_stat = sidecar.stat()
+            sidecar_sig = (sidecar_stat.st_mtime_ns, sidecar_stat.st_size)
+        except OSError:
+            sidecar_sig = None
     key = str(path)
     with _lock:
         cached = _verify_cache.get(key)
-        if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
-            return cached[2]
+        if (
+            cached
+            and cached[0] == stat.st_mtime_ns
+            and cached[1] == stat.st_size
+            and cached[2] == sidecar_sig
+        ):
+            return cached[3]
 
-    if not sidecar.is_file():
+    if sidecar_sig is None:
         result = {"status": "missing_sidecar"}
     else:
         expected = _expected_hash(sidecar)
@@ -101,7 +115,7 @@ def _verify(path: pathlib.Path) -> dict:
                     "actual": actual,
                 }
     with _lock:
-        _verify_cache[key] = (stat.st_mtime_ns, stat.st_size, result)
+        _verify_cache[key] = (stat.st_mtime_ns, stat.st_size, sidecar_sig, result)
     return result
 
 
@@ -119,13 +133,21 @@ def _collect(directory: pathlib.Path, kind: str) -> list[dict]:
         except OSError:
             continue
         verification = _verify(path)
+        created_at = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
+        archive = BackupArchive(
+            name=path.name,
+            kind=kind,
+            size_bytes=stat.st_size,
+            sha256_status=str(verification.get("status") or "unknown"),
+            created_at=created_at,
+        )
         items.append(
             {
-                "name": path.name,
-                "kind": kind,
-                "size": stat.st_size,
-                "size_human": _human_size(stat.st_size),
-                "created_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+                "name": archive.name,
+                "kind": archive.kind,
+                "size": archive.size_bytes,
+                "size_human": _human_size(archive.size_bytes),
+                "created_at": archive.created_at,
                 "sha256": verification,
                 "hardlinked": stat.st_nlink > 1,
                 "over_retention": False,
@@ -461,11 +483,6 @@ def inspect_archive(path: pathlib.Path) -> dict:
     safe to store or restore.
     """
     try:
-        from compression import zstd
-    except ImportError as exc:  # pragma: no cover - Python < 3.14
-        raise ValueError("modul zstd Python tidak tersedia") from exc
-
-    try:
         raw_size = path.stat().st_size
     except OSError as exc:
         raise ValueError(f"tidak dapat membaca arsip: {exc}") from exc
@@ -481,7 +498,7 @@ def inspect_archive(path: pathlib.Path) -> dict:
     files: list[str] = []
 
     try:
-        with zstd.ZstdFile(path, "rb") as compressed:
+        with open_zstd_reader(path) as compressed:
             with tarfile.open(fileobj=compressed, mode="r|") as archive:
                 for member in archive:
                     entries += 1
