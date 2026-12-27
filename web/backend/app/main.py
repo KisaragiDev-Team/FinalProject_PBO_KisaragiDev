@@ -156,5 +156,7 @@ def serve_frontend(full_path: str):
 
     index = dist / "index.html"
     if index.is_file():
-        return FileResponse(index, media_type="text/html")
+        # SPA shell must never be cached: a stale index.html would reference
+        # old hashed assets and render a blank page after a rebuild.
+        return FileResponse(index, media_type="text/html", headers={"Cache-Control": "no-cache"})
     return PlainTextResponse("index.html missing from frontend build", status_code=503)
