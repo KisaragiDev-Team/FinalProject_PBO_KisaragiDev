@@ -71,7 +71,7 @@ export interface UpdatesInfo {
     aur_count: number;
     official: ArchUpdate[];
     aur: ArchUpdate[];
-    errors: string[];
+    errors: (string | Record<string, unknown>)[];
     error: string | null;
   };
   docker: {
@@ -85,7 +85,7 @@ export interface UpdatesInfo {
     up_to_date_count: number;
     skipped: { image: string; reason?: string }[];
     skipped_count: number;
-    errors: string[];
+    errors: (string | Record<string, unknown>)[];
     error: string | null;
   };
   state_error: string | null;

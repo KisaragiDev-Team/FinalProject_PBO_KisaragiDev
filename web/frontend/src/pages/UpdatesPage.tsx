@@ -155,7 +155,7 @@ export function UpdatesPage() {
                 <p className="mb-1 text-[11px] font-medium uppercase tracking-wide text-amber-300/80">Catatan pemeriksaan</p>
                 <ul className="space-y-0.5 text-[11px] text-amber-200/70">
                   {data.arch.errors.map((error, index) => (
-                    <li key={index}>• {error}</li>
+                    <li key={index}>• {typeof error === "string" ? error : JSON.stringify(error)}</li>
                   ))}
                 </ul>
               </div>
@@ -260,7 +260,7 @@ export function UpdatesPage() {
                 <p className="mb-1 text-[11px] font-medium uppercase tracking-wide text-amber-300/80">Catatan pemeriksaan</p>
                 <ul className="space-y-0.5 text-[11px] text-amber-200/70">
                   {data.docker.errors.map((error, index) => (
-                    <li key={index}>• {error}</li>
+                    <li key={index}>• {typeof error === "string" ? error : JSON.stringify(error)}</li>
                   ))}
                 </ul>
               </div>
