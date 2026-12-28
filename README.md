@@ -645,3 +645,7 @@ systemctl --user status homelab-manager-web.service
 Default: `http://<ip-server>:8090`. Isi `HM_WEB_AUTH_TOKEN` bila dashboard
 diekspos ke internet. Dokumentasi lengkap, konfigurasi, API, dan batasan ada di
 [`web/README.md`](web/README.md).
+
+## 15. Lisensi
+
+Proyek ini dirilis di bawah lisensi MIT. Lihat file [`LICENSE`](LICENSE) untuk teks lengkapnya.
